@@ -1,0 +1,8 @@
+opencv-python
+mediapipe
+numpy
+pynput
+img2pdf
+# Tier 3 stretch goal only (big download, optional):
+# pix2tex
+# matplotlib
