@@ -105,7 +105,7 @@ class DrawingCanvas:
     @staticmethod
     def _read_state(state):
         cursor = state.get("cursor")
-        if cursor is None or state.get("Hand detected") is False:
+        if cursor is None or state.get("hand_detected") is False:
             return None, False, False
         gesture = str(state.get("gesture", "")).lower()
         drawing = bool(state.get("drawing", state.get("is_drawing", gesture in ("draw", "drawing"))))
