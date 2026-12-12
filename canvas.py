@@ -1,7 +1,8 @@
 """
 canvas.py  -  Ibrahim's module. Drawing surface, toolbar and cursor.
 Keyboard shortcuts
-    1-6 pick colour    [ / ]  thinner / thicker    E  toggle eraser
+    1-6 pick colour    [ / ]  thinner / thicker    E  toggle eraser     v for full screen
+
 """
 
 import time
