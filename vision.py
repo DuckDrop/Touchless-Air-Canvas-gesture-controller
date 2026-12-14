@@ -16,8 +16,8 @@ DEFAULT_MODEL = os.path.join("models", "hand_landmarker.task")
 
 REVERSE_SLIDES = False
 LOST_GRACE = 0.25
-SWIPE_WINDOW = 0.30
-SWIPE_DISTANCE = 0.30
+SWIPE_WINDOW = 0.45
+SWIPE_DISTANCE = 0.11
 SLIDE_COOLDOWN = 0.70
 SETTLE_TIME = 0.20
 SETTLE_DISTANCE = 0.04
@@ -27,7 +27,7 @@ JUMP_LIMIT = 0.20
 CANVAS_SMOOTHING = 0.7
 FILTER_MIN_CUTOFF = 1.0
 FILTER_BETA = 0.02
-DRAW_LOCKOUT = 0.8
+DRAW_LOCKOUT = 0.6
 ARROW_KEYS = {65363: 2555904, 65361: 2424832}
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
              "hand_landmarker/float16/1/hand_landmarker.task")
@@ -221,6 +221,8 @@ class HandTracker:
     def _slide(self, direction, now):
         if (now - self.last_slide < SLIDE_COOLDOWN
                 or now - self.last_draw < DRAW_LOCKOUT):
+            print(f"[swipe-debug] blocked: since_last_slide={now - self.last_slide:.2f}s "
+                  f"since_draw={now - self.last_draw:.2f}s")
             return
         if REVERSE_SLIDES:
             direction = -direction
@@ -251,6 +253,9 @@ class HandTracker:
 
         dx = x - self.history[0][1]
         dy = y - self.history[0][2]
+        if abs(dx) > 0.12 * width:
+            print(f"[swipe-debug] moved dx={dx / width:+.2f} dy={dy / height:+.2f} "
+                  f"(need {SWIPE_DISTANCE:.2f} wide)")
         if abs(dx) > SWIPE_DISTANCE * width and abs(dx) > 2 * abs(dy):
             self._slide(1 if dx > 0 else -1, now)
             self.swipe_armed = False

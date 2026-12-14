@@ -17,18 +17,21 @@ Run:
 Keys (always work, handy during the demo):
     N / P   next / previous slide          S   save slide to PDF
     C       clear drawing                  K   toggle sending arrow keys to the OS
+    O       desktop mode on/off (also Ctrl+Alt+D from anywhere)
     R       reload the slides folder       Q / Esc   quit
   Mouse mode only:  left-drag draw, right-drag erase, A / D swipe, F fist
 """
 
 import argparse
 import os
+import threading
 import time
 
 import cv2
 import numpy as np
 
 from actions import SlideDeck, KeyController, PDFExporter, ShapeSnapper, ActionManager
+import desktop
 
 WIDTH, HEIGHT = 1280, 720
 WINDOW = "Air-Canvas Controller"
@@ -157,7 +160,12 @@ def main():
     ap.add_argument("--os-keys", action="store_true", help="start with arrow-key forwarding ON")
     args = ap.parse_args()
 
-    cv2.namedWindow(WINDOW, cv2.WINDOW_AUTOSIZE)
+    desktop.enable_dpi_awareness()      # real pixel coordinates for the desktop overlay
+
+    # Resizable window, opened smaller than the 1280x720 frame so it fits on screens
+    # with Windows display scaling (125%/150%). Drag the corners to resize.
+    cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(WINDOW, 960, 540)
     cap = open_camera(args.camera)
     tracker, mouse_mode = load_tracker(args.mouse)
     canvas = load_canvas()
@@ -203,6 +211,22 @@ def main():
         flash_until = time.time() + 0.4
         say(f"Saved -> {pdf or png}", 4)
 
+    # ---- Desktop mode: draw on top of the whole screen (O key or Ctrl+Alt+D) ----
+    session = None
+    toggle_event = threading.Event()
+    hotkeys = desktop.Hotkeys(toggle_event.set)
+
+    def toggle_desktop():
+        nonlocal session
+        if session is None:
+            try:
+                session = desktop.DesktopSession(frame_size=(WIDTH, HEIGHT))
+            except Exception as e:
+                say(f"Desktop mode unavailable: {e}", 5)
+                return
+        session.toggle()
+        say("Desktop mode ON" if session.active else "Desktop mode off", 3)
+
     last_output = blank.copy()
 
     while True:
@@ -222,49 +246,63 @@ def main():
         state.setdefault("hand_detected", False)
         state["fps"] = fps
 
-        # 3. actions from gestures + toolbar buttons
-        events = actions.update(state)
-        if getattr(canvas, "save_requested", False):
-            canvas.save_requested = False
-            events.append("SAVE")
-        if getattr(canvas, "clear_requested", False):
-            canvas.clear_requested = False
-            clear_canvas(canvas)
+        if toggle_event.is_set():
+            toggle_event.clear()
+            toggle_desktop()
 
-        for ev in events:
-            if ev == "NEXT_SLIDE":
-                change_slide(+1)
-            elif ev == "PREV_SLIDE":
-                change_slide(-1)
+        if session is not None and session.active:
+            # DESKTOP MODE: the overlay does all the drawing; this window just shows the camera
+            session.process(state)
+            output = cam
+            cv2.rectangle(output, (0, HEIGHT - 34), (WIDTH, HEIGHT), (0, 0, 0), -1)
+            cv2.putText(output, f"DESKTOP MODE   |   in front: {session.focus or '?'}   |   O or Ctrl+Alt+D to exit",
+                        (12, HEIGHT - 11), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 1, cv2.LINE_AA)
+            last_output = output
+            cv2.imshow(WINDOW, output)
+        else:
+            # 3. actions from gestures + toolbar buttons
+            events = actions.update(state)
+            if getattr(canvas, "save_requested", False):
+                canvas.save_requested = False
+                events.append("SAVE")
+            if getattr(canvas, "clear_requested", False):
+                canvas.clear_requested = False
+                clear_canvas(canvas)
 
-        # 4. background: slide (with small webcam view) or the webcam itself
-        slide = deck.current()
-        background = picture_in_picture(slide, cam) if slide is not None else cam
+            for ev in events:
+                if ev == "NEXT_SLIDE":
+                    change_slide(+1)
+                elif ev == "PREV_SLIDE":
+                    change_slide(-1)
 
-        # 5. shape snapping, before the canvas draws this frame
-        if "SNAP" in events and get_layer(canvas) is not None:
-            stroke = actions.take_stroke()
-            shape = snapper.classify(stroke)
-            if shape:
-                layer = get_layer(canvas)
-                color = tuple(int(c) for c in getattr(canvas, "color", (0, 0, 255)))
-                thick = int(getattr(canvas, "thickness", 6))
-                snapper.erase_stroke(layer, stroke, thick)
-                snapper.draw(layer, shape, color, thick)
-                say(f"Snapped to {shape['type']}")
+            # 4. background: slide (with small webcam view) or the webcam itself
+            slide = deck.current()
+            background = picture_in_picture(slide, cam) if slide is not None else cam
 
-        # 6. canvas draws strokes, toolbar, cursor
-        output = canvas.update(state, background)
-        if output is None:
-            output = background
-        last_output = output
+            # 5. shape snapping, before the canvas draws this frame
+            if "SNAP" in events and get_layer(canvas) is not None:
+                stroke = actions.take_stroke()
+                shape = snapper.classify(stroke)
+                if shape:
+                    layer = get_layer(canvas)
+                    color = tuple(int(c) for c in getattr(canvas, "color", (0, 0, 255)))
+                    thick = int(getattr(canvas, "thickness", 6))
+                    snapper.erase_stroke(layer, stroke, thick)
+                    snapper.draw(layer, shape, color, thick)
+                    say(f"Snapped to {shape['type']}")
 
-        if "SAVE" in events:
-            save(slide if slide is not None else cam)
+            # 6. canvas draws strokes, toolbar, cursor
+            output = canvas.update(state, background)
+            if output is None:
+                output = background
+            last_output = output
 
-        # 7. HUD + show
-        draw_hud(output, deck, keys, actions, state, message, flash_until, mouse_mode)
-        cv2.imshow(WINDOW, output)
+            if "SAVE" in events:
+                save(slide if slide is not None else cam)
+
+            # 7. HUD + show
+            draw_hud(output, deck, keys, actions, state, message, flash_until, mouse_mode)
+            cv2.imshow(WINDOW, output)
 
         now = time.time()
         fps = 0.9 * fps + 0.1 * (1.0 / max(now - last_t, 1e-6))
@@ -280,15 +318,19 @@ def main():
                 pass
             elif k in (ord("q"), ord("Q"), 27):
                 break
-            elif k in (ord("n"), ord("N")) or key == 2555904:     # N or Right arrow
+            # While OS arrow keys are ON, our own injected arrow presses can come back to this
+            # window; ignore arrow keys then, otherwise each swipe re-triggers itself in a loop.
+            elif k in (ord("n"), ord("N")) or (key == 2555904 and not keys.enabled):  # N or Right arrow
                 change_slide(+1)
-            elif k in (ord("p"), ord("P")) or key == 2424832:     # P or Left arrow
+            elif k in (ord("p"), ord("P")) or (key == 2424832 and not keys.enabled):  # P or Left arrow
                 change_slide(-1)
             elif k in (ord("s"), ord("S")):
                 save(slide if slide is not None else cam)
             elif k in (ord("c"), ord("C")):
                 clear_canvas(canvas)
                 say("Cleared")
+            elif k in (ord("o"), ord("O")):
+                toggle_desktop()
             elif k in (ord("k"), ord("K")):
                 say("OS arrow keys " + ("ON" if keys.toggle() else "off"))
             elif k in (ord("r"), ord("R")):
@@ -298,6 +340,9 @@ def main():
         if cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
             break
 
+    if session is not None:
+        session.close()
+    hotkeys.stop()
     if cap is not None:
         cap.release()
     cv2.destroyAllWindows()
