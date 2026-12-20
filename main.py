@@ -19,6 +19,9 @@ Keys (always work, handy during the demo):
     C       clear drawing                  K   toggle sending arrow keys to the OS
     O       desktop mode on/off (also Ctrl+Alt+D from anywhere)
     R       reload the slides folder       Q / Esc   quit
+    B       fullscreen on/off (or start with --fullscreen)
+    V       webcam full-screen view on/off (slide hidden; or start with --camera-only)
+    W       drawing mode                   L         slides mode      M / Tab   switch mode
   Mouse mode only:  left-drag draw, right-drag erase, A / D swipe, F fist
 """
 
@@ -46,6 +49,9 @@ def main():
     ap.add_argument("--slides", default="slides", help="folder of slide images (default: slides)")
     ap.add_argument("--camera", type=int, default=0, help="webcam index (default: 0)")
     ap.add_argument("--os-keys", action="store_true", help="start with arrow-key forwarding ON")
+    ap.add_argument("--fullscreen", action="store_true", help="start in fullscreen (B toggles)")
+    ap.add_argument("--camera-only", action="store_true",
+                    help="show the webcam full-frame instead of the slide (V toggles)")
     args = ap.parse_args()
 
     desktop.enable_dpi_awareness()      # real pixel coordinates for the desktop overlay
@@ -54,6 +60,10 @@ def main():
     # with Windows display scaling (125%/150%). Drag the corners to resize.
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(WINDOW, 960, 540)
+    full = args.fullscreen
+    cam_view = args.camera_only         # True = webcam fills the frame, slide hidden
+    if full:
+        cv2.setWindowProperty(WINDOW, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
     cap = open_camera(args.camera)
     tracker, mouse_mode = load_tracker(args.mouse)
     canvas = load_canvas()
@@ -150,6 +160,8 @@ def main():
         else:
             # 3. actions from gestures + toolbar buttons
             events = actions.update(state)
+            if hasattr(canvas, "filter_events"):          # drawing mode ignores swipes, slides mode ignores snap
+                events = canvas.filter_events(events)
             if getattr(canvas, "save_requested", False):
                 canvas.save_requested = False
                 events.append("SAVE")
@@ -163,9 +175,21 @@ def main():
                 elif ev == "PREV_SLIDE":
                     change_slide(-1)
 
+            step = getattr(canvas, "slide_request", 0)    # toolbar PREV / NEXT buttons (slides mode)
+            if step:
+                canvas.slide_request = 0
+                change_slide(step)
+            notice = getattr(canvas, "notice", None)      # e.g. "SLIDES mode - ..."
+            if notice:
+                canvas.notice = None
+                say(notice)
+
             # 4. background: slide (with small webcam view) or the webcam itself
             slide = deck.current()
-            background = picture_in_picture(slide, cam) if slide is not None else cam
+            if slide is None or cam_view:
+                background = cam
+            else:
+                background = picture_in_picture(slide, cam)
 
             # 5. shape snapping, before the canvas draws this frame
             if "SNAP" in events and get_layer(canvas) is not None:
@@ -186,7 +210,7 @@ def main():
             last_output = output
 
             if "SAVE" in events:
-                save(slide if slide is not None else cam)
+                save(slide if (slide is not None and not cam_view) else cam)
 
             # 7. HUD + show
             draw_hud(output, deck, keys, actions, state, message, flash_until, mouse_mode)
@@ -213,7 +237,7 @@ def main():
             elif k in (ord("p"), ord("P")) or (key == 2424832 and not keys.enabled):  # P or Left arrow
                 change_slide(-1)
             elif k in (ord("s"), ord("S")):
-                save(slide if slide is not None else cam)
+                save(slide if (slide is not None and not cam_view) else cam)
             elif k in (ord("c"), ord("C")):
                 clear_canvas(canvas)
                 say("Cleared")
@@ -221,6 +245,13 @@ def main():
                 toggle_desktop()
             elif k in (ord("k"), ord("K")):
                 say("OS arrow keys " + ("ON" if keys.toggle() else "off"))
+            elif k in (ord("b"), ord("B")):                 # B = big / fullscreen toggle
+                full = not full
+                cv2.setWindowProperty(WINDOW, cv2.WND_PROP_FULLSCREEN,
+                                      cv2.WINDOW_FULLSCREEN if full else cv2.WINDOW_NORMAL)
+            elif k in (ord("v"), ord("V")):                 # V = webcam full-frame view
+                cam_view = not cam_view
+                say("Webcam view" if cam_view else "Slide view")
             elif k in (ord("r"), ord("R")):
                 deck.reload()
                 say(f"Reloaded: {deck.label()}")
