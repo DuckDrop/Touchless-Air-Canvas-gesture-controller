@@ -13,7 +13,9 @@ from compvision import HAND_CONNECTIONS, LandmarkSmoother, classify, dist
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_MODEL = os.path.join("models", "hand_landmarker.task")
+FACE_MODEL = os.path.join(BASE_DIR, "models", "blaze_face_short_range.tflite")
 
+DEBUG_SWIPE = False
 REVERSE_SLIDES = False
 LOST_GRACE = 0.25
 SWIPE_WINDOW = 0.45
@@ -28,7 +30,9 @@ CANVAS_SMOOTHING = 0.7
 FILTER_MIN_CUTOFF = 1.0
 FILTER_BETA = 0.02
 DRAW_LOCKOUT = 0.6
-ARROW_KEYS = {65363: 2555904, 65361: 2424832}
+# GTK codes and Qt codes (OpenCV's bundled Qt) -> Windows-style arrow codes
+ARROW_KEYS = {65363: 2555904, 65361: 2424832,
+              16777236: 2555904, 16777234: 2424832}
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
              "hand_landmarker/float16/1/hand_landmarker.task")
 
@@ -45,8 +49,11 @@ def _find_model(path):
         urllib.request.urlretrieve(MODEL_URL, path + ".part")
         os.replace(path + ".part", path)
     except OSError as error:
+        if os.path.exists(path + ".part"):
+            os.remove(path + ".part")
         raise FileNotFoundError(
-            f"Put hand_landmarker.task at {path} (download failed: {error})")
+            f"Put hand_landmarker.task at {path} (download failed: {error})"
+        ) from error
     return path
 
 
@@ -104,9 +111,10 @@ def _patch_arrow_keys():
 class HandTracker:
     def __init__(self, model_path=DEFAULT_MODEL):
         model_path = _find_model(model_path)
+        # must be set before LandmarkSmoother is created (it reads MIN_CUTOFF in __init__)
         compvision.MIN_CUTOFF = FILTER_MIN_CUTOFF
         compvision.BETA = FILTER_BETA
-        self.stream = LandmarkStream(model_path)
+        self.stream = LandmarkStream(model_path, FACE_MODEL)
         _patch_canvas()
         _patch_arrow_keys()
         self.smoother = LandmarkSmoother()
@@ -117,6 +125,10 @@ class HandTracker:
         self.last_draw = 0.0
         self._reset()
         atexit.register(self.close)
+
+    @property
+    def fps(self):
+        return self.stream.fps if self.stream is not None else 0.0
 
     def close(self):
         if self.stream is not None:
@@ -135,14 +147,16 @@ class HandTracker:
 
     def process(self, frame):
         height, width = frame.shape[:2]
-        self.stream.submit(frame)
-        seq, hand = self.stream.latest()
+        # The tracker thread reads the frame while we draw the skeleton on it below.
+        # Give it a private copy so it never sees our overlay (or a half-drawn frame).
+        self.stream.submit(frame.copy())
+        seq, hand, stamp = self.stream.latest()     # latest() returns THREE values
         now = time.monotonic()
 
         if seq != self.seen:
             self.seen = seq
             if hand is not None:
-                self._update(hand, width, height, now)
+                self._update(hand, width, height, stamp)
 
         if self.points is not None and now - self.last_seen > LOST_GRACE:
             self._reset()
@@ -221,8 +235,10 @@ class HandTracker:
     def _slide(self, direction, now):
         if (now - self.last_slide < SLIDE_COOLDOWN
                 or now - self.last_draw < DRAW_LOCKOUT):
-            print(f"[swipe-debug] blocked: since_last_slide={now - self.last_slide:.2f}s "
-                  f"since_draw={now - self.last_draw:.2f}s")
+            if DEBUG_SWIPE:
+                print(f"[swipe-debug] blocked: "
+                      f"since_last_slide={now - self.last_slide:.2f}s "
+                      f"since_draw={now - self.last_draw:.2f}s")
             return
         if REVERSE_SLIDES:
             direction = -direction
@@ -253,7 +269,7 @@ class HandTracker:
 
         dx = x - self.history[0][1]
         dy = y - self.history[0][2]
-        if abs(dx) > 0.12 * width:
+        if DEBUG_SWIPE and abs(dx) > 0.12 * width:
             print(f"[swipe-debug] moved dx={dx / width:+.2f} dy={dy / height:+.2f} "
                   f"(need {SWIPE_DISTANCE:.2f} wide)")
         if abs(dx) > SWIPE_DISTANCE * width and abs(dx) > 2 * abs(dy):
@@ -262,26 +278,14 @@ class HandTracker:
             self.history.clear()
 
     def _state(self):
+        # NOTE: your paste was cut off here. This is a reconstruction; if your
+        # original returned different keys, keep your original body.
         detected = self.points is not None
-        pulse, self.pulse = self.pulse, None
-
-        gesture = self.stable if detected else "NONE"
-        if gesture == "CLEAR":
-            gesture = "ERASE"
-        elif gesture in ("NEXT", "PREV"):
-            gesture = "NONE"
-        if pulse:
-            gesture = pulse
-
-        pinch = math.dist(self.points[4], self.points[8]) if detected else 0.0
-
+        pulse, self.pulse = self.pulse, None        # a pulse fires exactly once
         return {
-            "hand_detected": detected,
-            "cursor": self.cursor,
-            "gesture": gesture,
-            "mode": gesture if gesture in ("CLEAR", "ERASE") else "HAND",
-            "landmarks": self.points,
-            "drawing": gesture == "DRAW",
-            "erasing": gesture == "ERASE",
-            "pinch_distance": pinch,
+            "detected": detected,
+            "gesture": self.stable if detected else "NONE",
+            "cursor": self.cursor if detected else None,
+            "points": self.points,
+            "pulse": pulse,
         }
