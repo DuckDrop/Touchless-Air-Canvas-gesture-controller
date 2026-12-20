@@ -1,6 +1,7 @@
 import glob
 import math
 import os
+import re
 import threading
 import time
 
@@ -23,12 +24,18 @@ DETECT_W = 640            # size the tracker sees (it runs on its own thread, so
 FACE_EVERY = 4            # run the face detector every Nth processed frame
 
 # ----------------------------------------------------------------- hand-vs-face filtering
-HAND_DET_CONF = 0.75
-HAND_PRES_CONF = 0.65
-HAND_TRACK_CONF = 0.6
-MIN_HANDEDNESS = 0.85
-FACE_IOU_REJECT = 0.45
-REJECTS_BEFORE_RESET = 8
+# MediaPipe's own defaults are 0.5. Higher values make it refuse to find a hand that is
+# pointing, tilted, or a bit far away, which is the "isn't detecting" symptom.
+HAND_DET_CONF = 0.5
+HAND_PRES_CONF = 0.5
+HAND_TRACK_CONF = 0.5
+# Left/right confidence. It drops a lot for a one-finger pose or a sideways hand, so keep it low:
+# it is only a rough "is this really a hand" check (shape + face checks do the rest).
+MIN_HANDEDNESS = 0.55
+FACE_IOU_REJECT = 0.55
+REJECTS_BEFORE_RESET = 12
+PALM_RATIO = (0.20, 1.60)   # palm width / palm length; small when the hand is seen edge-on
+PALM_LEN = (0.02, 0.50)     # palm length as a fraction of frame height
 DEBUG_FILTER = False      # True prints score / palm ratio so you can tune the limits
 
 # ----------------------------------------------------------------- smoothing
@@ -41,11 +48,13 @@ TIP = 8
 FAST_SWITCH = 2
 SLOW_SWITCH = 3
 LEAVE_DRAW = 3            # frames needed to leave DRAW: stops strokes breaking on a flicker
-LOST_GRACE = 0.20
+LOST_GRACE = 0.30         # keep the hand through a few missed detections
 HOLD_TIME = {"NEXT": 0.35, "PREV": 0.35, "COLOR": 0.40,
-             "UNDO": 0.40, "CLEAR": 0.30}
-FINGER_ANGLE = 150
-FINGER_MARGIN = 1.03
+             "UNDO": 0.40, "CLEAR": 0.80}      # CLEAR is destructive: needs a deliberate hold
+FINGER_ANGLE = 145        # finger we WANT up: PIP angle above this counts as straight
+FINGER_MARGIN = 1.04      #   ... and the tip must be this much farther from the wrist than the PIP
+STRICT_ANGLE = 155        # fingers that should be folded only block a gesture
+STRICT_MARGIN = 1.10      #   when they are clearly extended (a half-curled finger doesn't count)
 
 # ----------------------------------------------------------------- drawing
 BRUSH = 7
@@ -77,9 +86,17 @@ def angle(a, b, c):
     return math.degrees(math.acos(max(-1.0, min(1.0, cos))))
 
 
-def finger_up(pts, mcp, pip, tip):
-    return (angle(pts[mcp], pts[pip], pts[tip]) > FINGER_ANGLE
-            and dist(pts[tip], pts[0]) > FINGER_MARGIN * dist(pts[pip], pts[0]))
+def finger_up(pts, mcp, pip, tip, strict=False):
+    """Is this finger extended?
+
+    strict=False is the lenient test, used for the finger a gesture needs up (the index
+    when drawing). strict=True needs a clearly straight finger; it is used for the other
+    fingers so that a slightly relaxed finger doesn't turn DRAW into HOVER.
+    """
+    min_angle = STRICT_ANGLE if strict else FINGER_ANGLE
+    margin = STRICT_MARGIN if strict else FINGER_MARGIN
+    return (angle(pts[mcp], pts[pip], pts[tip]) > min_angle
+            and dist(pts[tip], pts[0]) > margin * dist(pts[pip], pts[0]))
 
 
 def thumb_up(pts):
@@ -117,9 +134,9 @@ def classify(pts):
         return "NEXT" if direction > 0 else "PREV"
 
     index = finger_up(pts, 5, 6, 8)
-    middle = finger_up(pts, 9, 10, 12)
-    ring = finger_up(pts, 13, 14, 16)
-    pinky = finger_up(pts, 17, 18, 20)
+    middle = finger_up(pts, 9, 10, 12, strict=True)
+    ring = finger_up(pts, 13, 14, 16, strict=True)
+    pinky = finger_up(pts, 17, 18, 20, strict=True)
     fingers = (index, middle, ring, pinky)
     thumb = thumb_up(pts)
 
@@ -216,6 +233,8 @@ class HandTracker:
         self.lock = threading.Lock()
         self.seq, self.hand, self.t = 0, None, 0.0
         self.fps = 0.0
+        self.note = "waiting for first frame"   # why there is no hand (shown on screen)
+        self._last_error = None
 
         # worker-thread state
         self.start = time.monotonic()
@@ -264,8 +283,8 @@ class HandTracker:
             return False, 0.0
         ratio = palm_wid / palm_len
         span = q.max(axis=0) - q.min(axis=0)
-        ok = (0.4 < ratio < 1.3
-              and 0.04 < palm_len < 0.45
+        ok = (PALM_RATIO[0] < ratio < PALM_RATIO[1]
+              and PALM_LEN[0] < palm_len < PALM_LEN[1]
               and max(span) < 1.6)
         return ok, ratio
 
@@ -276,16 +295,25 @@ class HandTracker:
     def _evaluate(self, result):
         if not result.hand_landmarks:
             self.rejects = 0
+            self.note = "model sees no hand (more light / hand closer / check camera)"
             return None
         pts = np.array([(p.x, p.y) for p in result.hand_landmarks[0]])
         score = result.handedness[0][0].score
         plausible, ratio = self._plausible(pts)
+        on_face = self._on_face(pts)
         if DEBUG_FILTER:
-            print(f"score={score:.2f} palm_ratio={ratio:.2f} plausible={plausible}")
-        if score >= MIN_HANDEDNESS and plausible and not self._on_face(pts):
+            print(f"score={score:.2f} palm_ratio={ratio:.2f} plausible={plausible} face={on_face}")
+        if score >= MIN_HANDEDNESS and plausible and not on_face:
             self.rejects = 0
+            self.note = ""
             return pts
         self.rejects += 1
+        if score < MIN_HANDEDNESS:
+            self.note = f"hand rejected: score {score:.2f} < {MIN_HANDEDNESS}"
+        elif not plausible:
+            self.note = f"hand rejected: odd shape (palm ratio {ratio:.2f})"
+        else:
+            self.note = "hand rejected: overlaps your face"
         return None
 
     def _update_faces(self, image, size):
@@ -309,7 +337,7 @@ class HandTracker:
         image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
 
         self.frame_no += 1
-        if self.face_detector and self.frame_no % FACE_EVERY == 1:
+        if self.face_detector and (self.frame_no - 1) % FACE_EVERY == 0:
             self._update_faces(image, small.shape)
 
         self.last_ts = max(self.last_ts + 1,
@@ -338,7 +366,11 @@ class HandTracker:
             try:
                 self._process(frame)
             except Exception as exc:        # keep running; one bad frame must not kill tracking
-                print(f"tracker error: {exc}")
+                message = f"{type(exc).__name__}: {exc}"
+                self.note = f"tracker error: {message}"
+                if message != self._last_error:      # don't spam the same error every frame
+                    self._last_error = message
+                    print(f"tracker error: {message}")
                 time.sleep(0.01)
 
     # ---- API for the main thread (both are instant) ----------------------------
@@ -356,6 +388,8 @@ class HandTracker:
             self.alive = False
             self.cv.notify()
         self.thread.join(timeout=2)
+        if self.thread.is_alive():          # still inside MediaPipe: closing it now could crash
+            return
         self.landmarker.close()
         if self.face_detector:
             self.face_detector.close()
@@ -474,10 +508,26 @@ class Slide:
             self.mask[:] = 0
 
 
+def _natural_key(path):
+    """slide2.png sorts before slide10.png."""
+    name = os.path.basename(path)
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name)]
+
+
+def _read_image(path):
+    """cv2.imread that also copes with non-ASCII paths (returns None for non-images)."""
+    try:
+        data = np.fromfile(path, np.uint8)
+        return cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
+    except OSError:
+        return None
+
+
 class Deck:
     def __init__(self, w, h, folder=SLIDES_DIR):
         self.w, self.h, self.index = w, h, 0
-        images = [cv2.imread(p) for p in sorted(glob.glob(os.path.join(folder, "*")))]
+        paths = sorted(glob.glob(os.path.join(folder, "*")), key=_natural_key)
+        images = [_read_image(p) for p in paths]
         self.slides = [Slide(w, h, self._fit(i)) for i in images if i is not None]
         self.from_images = bool(self.slides)
         if not self.slides:
@@ -511,8 +561,11 @@ class Deck:
             view = slide.background.copy()
             small = cv2.resize(camera_frame, (self.w // 5, self.h // 5))
             view[-small.shape[0]:, -small.shape[1]:] = small
-        cv2.copyTo(slide.ink, slide.mask, view)
-        return view
+        # Alpha-composite the ink: out = view * (1 - coverage) + ink. Strokes are drawn
+        # anti-aliased onto black, so a hard copy (cv2.copyTo with a mask) leaves a dark
+        # fringe around every line.
+        inverse = cv2.merge([255 - slide.mask] * 3)
+        return cv2.add(cv2.multiply(view, inverse, scale=1 / 255), slide.ink)
 
 
 # ================================================================= app
@@ -529,6 +582,7 @@ class AirCanvas:
         self.last_seen = 0.0
         self.fps, self.last_frame = 0.0, time.monotonic()
         self.view = None
+        self.note = ""                  # tracker's reason for "no hand", shown on screen
         self.pen = self.rubber = None
 
     def lift(self):
@@ -605,6 +659,7 @@ class AirCanvas:
     def step(self, frame, tracker):
         tracker.submit(frame)
         seq, hand, t = tracker.latest()
+        self.note = tracker.note
         if seq != self.seen:
             self.seen = seq
             if hand is None:
@@ -665,6 +720,11 @@ def draw_status(view, app, mode, fps, det_fps):
     cv2.circle(view, (25, 25), 13, COLORS[app.color], -1)
     cv2.putText(view, text, (50, 33), cv2.FONT_HERSHEY_SIMPLEX, 0.75,
                 (255, 255, 255), 2, cv2.LINE_AA)
+    if mode == "NO HAND" and app.note:
+        # why nothing is being tracked (rejection reason, tracker error, ...)
+        cv2.rectangle(view, (0, 50), (900, 80), (30, 30, 30), -1)
+        cv2.putText(view, app.note, (12, 72), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
+                    (0, 200, 255), 1, cv2.LINE_AA)
 
 
 def draw_skeleton(view, pts):
@@ -699,6 +759,9 @@ def main():
                 failures += 1
                 if failures >= 10:
                     print("image was not read")
+                    break
+                # keep the window responsive (and 'q' working) while the camera stalls
+                if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
                 continue
             failures = 0
