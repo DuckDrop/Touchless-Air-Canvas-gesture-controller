@@ -141,12 +141,21 @@ class DesktopSession:
 
         canvas_state = self._to_canvas(screen)
         events = self.actions.update(canvas_state, now)
+        events = self.canvas.filter_events(events)      # drawing mode ignores swipes, slides mode ignores snap
         if self.canvas.save_requested:
             self.canvas.save_requested = False
             events.append("SAVE")
         if self.canvas.clear_requested:
             self.canvas.clear_requested = False
             self.canvas.clear()
+
+        step = self.canvas.slide_request                # toolbar PREV / NEXT buttons (slides mode)
+        if step:
+            self.canvas.slide_request = 0
+            self._swipe(step, in_ppt, own_window)
+        if self.canvas.notice:
+            self.say(self.canvas.notice)
+            self.canvas.notice = None
 
         for ev in events:
             if ev == "NEXT_SLIDE":
@@ -164,7 +173,7 @@ class DesktopSession:
 
         # dwell click (never inside PowerPoint, the toolbar strip, or right after drawing)
         allowed = (not in_ppt and cursor is not None
-                   and cursor[1] > (self.toolbar_h + CLICK_MIN_Y_PAD) / self.k
+                   and cursor[1] > (self.canvas.ui_bottom + CLICK_MIN_Y_PAD) / self.k   # toolbar and open menu
                    and now - self.last_draw > DRAW_QUIET)
         clicked = self.dwell.update(now, gesture, cursor, allowed)
         if clicked:
