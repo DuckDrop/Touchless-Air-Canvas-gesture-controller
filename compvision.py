@@ -1,29 +1,43 @@
-import glob
-import math
-import os
-import threading
-import time
 
-import cv2
-import mediapipe as mp
-import numpy as np
-from mediapipe.tasks import python as mp_python
-from mediapipe.tasks.python import vision as mp_vision
-
+# ----------------------------------------------------------------- paths
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_PATH = os.path.join(BASE_DIR, "models", "hand_landmarker.task")
+# optional: if this file exists, hands overlapping a detected face are rejected
+FACE_MODEL_PATH = os.path.join(BASE_DIR, "models", "blaze_face_short_range.tflite")
 SLIDES_DIR = os.path.join(BASE_DIR, "slides")
+
+# ----------------------------------------------------------------- camera / detection
 CAMERA_INDEX = 0
 FRAME_W, FRAME_H = 1280, 720
-DETECT_W = 480
+DETECT_W = 640            # size the tracker sees (it runs on its own thread, so this is cheap)
+FACE_EVERY = 4            # run the face detector every Nth processed frame
 
-MIN_CUTOFF = 1.5
+# ----------------------------------------------------------------- hand-vs-face filtering
+HAND_DET_CONF = 0.75
+HAND_PRES_CONF = 0.65
+HAND_TRACK_CONF = 0.6
+MIN_HANDEDNESS = 0.85
+FACE_IOU_REJECT = 0.45
+REJECTS_BEFORE_RESET = 8
+DEBUG_FILTER = False      # True prints score / palm ratio so you can tune the limits
+
+# ----------------------------------------------------------------- smoothing
+MIN_CUTOFF = 1.5          # all landmarks (gesture classification)
+TIP_CUTOFF = 3.5          # index fingertip: less smoothing = less drawing lag
 BETA = 0.06
+TIP = 8
+
+# ----------------------------------------------------------------- gestures
 FAST_SWITCH = 2
 SLOW_SWITCH = 3
+LEAVE_DRAW = 3            # frames needed to leave DRAW: stops strokes breaking on a flicker
 LOST_GRACE = 0.20
 HOLD_TIME = {"NEXT": 0.35, "PREV": 0.35, "COLOR": 0.40,
-             "UNDO": 0.40, "CLEAR": 0.0}
+             "UNDO": 0.40, "CLEAR": 0.30}
+FINGER_ANGLE = 150
+FINGER_MARGIN = 1.03
+
+# ----------------------------------------------------------------- drawing
 BRUSH = 7
 MAX_UNDO = 20
 COLORS = [(255, 0, 255), (0, 255, 255), (0, 255, 0), (255, 128, 0), (0, 0, 255)]
@@ -37,11 +51,13 @@ HAND_CONNECTIONS = [
 ]
 
 
+# ================================================================= geometry
 def dist(a, b):
     return math.hypot(a[0] - b[0], a[1] - b[1])
 
 
 def angle(a, b, c):
+    """Angle at b (degrees) between segments b->a and b->c."""
     v1 = (a[0] - b[0], a[1] - b[1])
     v2 = (c[0] - b[0], c[1] - b[1])
     norm = math.hypot(*v1) * math.hypot(*v2)
@@ -52,8 +68,8 @@ def angle(a, b, c):
 
 
 def finger_up(pts, mcp, pip, tip):
-    return (angle(pts[mcp], pts[pip], pts[tip]) > 155
-            and dist(pts[tip], pts[0]) > dist(pts[pip], pts[0]))
+    return (angle(pts[mcp], pts[pip], pts[tip]) > FINGER_ANGLE
+            and dist(pts[tip], pts[0]) > FINGER_MARGIN * dist(pts[pip], pts[0]))
 
 
 def thumb_up(pts):
@@ -112,10 +128,34 @@ def classify(pts):
     return "HOVER"
 
 
+def box_iou(a, b):
+    """IoU of two (x0, y0, x1, y1) boxes."""
+    ix0, iy0 = max(a[0], b[0]), max(a[1], b[1])
+    ix1, iy1 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+    area_a = (a[2] - a[0]) * (a[3] - a[1])
+    area_b = (b[2] - b[0]) * (b[3] - b[1])
+    union = area_a + area_b - inter
+    return inter / union if union > 0 else 0.0
+
+
+# ================================================================= camera
 class Camera:
+    """Reads frames on a background thread so the main loop never waits on the webcam."""
 
     def __init__(self, index=0):
-        self.cap = cv2.VideoCapture(index)
+        self.cap = None
+        # DirectShow is usually lower latency on Windows; fall back to the default backend
+        backends = [cv2.CAP_DSHOW, cv2.CAP_ANY] if os.name == "nt" else [cv2.CAP_ANY]
+        for backend in backends:
+            cap = cv2.VideoCapture(index, backend)
+            if cap.isOpened():
+                self.cap = cap
+                break
+            cap.release()
+        if self.cap is None:
+            self.cap = cv2.VideoCapture(index)
+
         self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_W)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_H)
@@ -153,48 +193,170 @@ class Camera:
         self.cap.release()
 
 
+# ================================================================= tracking
 class HandTracker:
-    def __init__(self, model_path):
+    """Runs MediaPipe on its own thread so the display loop never waits on it.
+
+    The main loop calls submit(frame) (instant) and latest() (instant). The worker
+    always grabs the newest frame, so slow frames are skipped instead of queueing up.
+    """
+
+    def __init__(self, model_path, face_model_path=None):
+        self.model_path = model_path
         self.lock = threading.Lock()
-        self.seq, self.hand, self.last_ts = 0, None, -1
+        self.seq, self.hand, self.t = 0, None, 0.0
+        self.fps = 0.0
+
+        # worker-thread state
         self.start = time.monotonic()
-        options = mp_vision.HandLandmarkerOptions(
-            base_options=mp_python.BaseOptions(model_asset_path=model_path),
-            running_mode=mp_vision.RunningMode.LIVE_STREAM,
-            num_hands=1,
-            min_hand_detection_confidence=0.6,
-            min_hand_presence_confidence=0.5,
-            min_tracking_confidence=0.5,
-            result_callback=self._on_result,
+        self.last_ts = -1
+        self.last_done = self.start
+        self.frame_no = 0
+        self.aspect = FRAME_W / FRAME_H
+        self.faces = []                 # normalized (x0, y0, x1, y1) boxes
+        self.rejects = 0
+
+        self.face_detector = None
+        if face_model_path and os.path.isfile(face_model_path):
+            self.face_detector = mp_vision.FaceDetector.create_from_options(
+                mp_vision.FaceDetectorOptions(
+                    base_options=mp_python.BaseOptions(model_asset_path=face_model_path),
+                    running_mode=mp_vision.RunningMode.IMAGE,
+                    min_detection_confidence=0.6,
+                )
+            )
+        self.landmarker = self._build()
+
+        self.cv = threading.Condition()
+        self.pending, self.alive = None, True
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def _build(self):
+        return mp_vision.HandLandmarker.create_from_options(
+            mp_vision.HandLandmarkerOptions(
+                base_options=mp_python.BaseOptions(model_asset_path=self.model_path),
+                running_mode=mp_vision.RunningMode.VIDEO,
+                num_hands=1,
+                min_hand_detection_confidence=HAND_DET_CONF,
+                min_hand_presence_confidence=HAND_PRES_CONF,
+                min_tracking_confidence=HAND_TRACK_CONF,
+            )
         )
-        self.landmarker = mp_vision.HandLandmarker.create_from_options(options)
 
-    def _on_result(self, result, image, timestamp_ms):
-        hand = None
-        if result.hand_landmarks:
-            hand = np.array([(p.x, p.y) for p in result.hand_landmarks[0]])
-        with self.lock:
-            self.seq, self.hand = self.seq + 1, hand
+    # ---- validation (worker thread) ---------------------------------------
+    def _plausible(self, p):
+        """Does this set of 21 points look like a real hand (and not a face)?"""
+        q = p * np.array([self.aspect, 1.0])
+        palm_len = np.linalg.norm(q[0] - q[9])
+        palm_wid = np.linalg.norm(q[5] - q[17])
+        if palm_len == 0:
+            return False, 0.0
+        ratio = palm_wid / palm_len
+        span = q.max(axis=0) - q.min(axis=0)
+        ok = (0.4 < ratio < 1.3
+              and 0.04 < palm_len < 0.45
+              and max(span) < 1.6)
+        return ok, ratio
 
-    def submit(self, frame):
+    def _on_face(self, p):
+        box = (p[:, 0].min(), p[:, 1].min(), p[:, 0].max(), p[:, 1].max())
+        return any(box_iou(box, f) > FACE_IOU_REJECT for f in self.faces)
+
+    def _evaluate(self, result):
+        if not result.hand_landmarks:
+            self.rejects = 0
+            return None
+        pts = np.array([(p.x, p.y) for p in result.hand_landmarks[0]])
+        score = result.handedness[0][0].score
+        plausible, ratio = self._plausible(pts)
+        if DEBUG_FILTER:
+            print(f"score={score:.2f} palm_ratio={ratio:.2f} plausible={plausible}")
+        if score >= MIN_HANDEDNESS and plausible and not self._on_face(pts):
+            self.rejects = 0
+            return pts
+        self.rejects += 1
+        return None
+
+    def _update_faces(self, image, size):
+        h, w = size[:2]
+        boxes = []
+        for det in self.face_detector.detect(image).detections:
+            b = det.bounding_box
+            pad = 0.1
+            boxes.append(((b.origin_x - pad * b.width) / w,
+                          (b.origin_y - pad * b.height) / h,
+                          (b.origin_x + (1 + pad) * b.width) / w,
+                          (b.origin_y + (1 + pad) * b.height) / h))
+        self.faces = boxes
+
+    # ---- worker loop ---------------------------------------------------------
+    def _process(self, frame):
         h, w = frame.shape[:2]
+        self.aspect = w / h
         small = cv2.resize(frame, (DETECT_W, DETECT_W * h // w))
         rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
         image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+
+        self.frame_no += 1
+        if self.face_detector and self.frame_no % FACE_EVERY == 1:
+            self._update_faces(image, small.shape)
+
         self.last_ts = max(self.last_ts + 1,
                            int((time.monotonic() - self.start) * 1000))
-        self.landmarker.detect_async(image, self.last_ts)
+        hand = self._evaluate(self.landmarker.detect_for_video(image, self.last_ts))
+
+        # stuck on something that is not a hand: start from a clean tracker
+        if self.rejects >= REJECTS_BEFORE_RESET:
+            self.rejects = 0
+            self.landmarker.close()
+            self.landmarker = self._build()
+
+        now = time.monotonic()
+        self.fps = 0.9 * self.fps + 0.1 / max(now - self.last_done, 1e-3)
+        self.last_done = now
+        with self.lock:
+            self.seq, self.hand, self.t = self.seq + 1, hand, now
+
+    def _loop(self):
+        while True:
+            with self.cv:
+                self.cv.wait_for(lambda: self.pending is not None or not self.alive)
+                if not self.alive:
+                    return
+                frame, self.pending = self.pending, None
+            try:
+                self._process(frame)
+            except Exception as exc:        # keep running; one bad frame must not kill tracking
+                print(f"tracker error: {exc}")
+                time.sleep(0.01)
+
+    # ---- API for the main thread (both are instant) ----------------------------
+    def submit(self, frame):
+        with self.cv:
+            self.pending = frame            # overwrites any older unprocessed frame
+            self.cv.notify()
 
     def latest(self):
         with self.lock:
-            return self.seq, self.hand
+            return self.seq, self.hand, self.t
 
     def close(self):
+        with self.cv:
+            self.alive = False
+            self.cv.notify()
+        self.thread.join(timeout=2)
         self.landmarker.close()
+        if self.face_detector:
+            self.face_detector.close()
 
 
 class LandmarkSmoother:
+    """One Euro filter. The index fingertip gets a higher cutoff (less lag)."""
+
     def __init__(self):
+        self.cutoff = np.full((21, 1), MIN_CUTOFF)
+        self.cutoff[TIP] = TIP_CUTOFF
         self.reset()
 
     def reset(self):
@@ -212,13 +374,15 @@ class LandmarkSmoother:
         a_d = self._alpha(1.0, dt)
         self.dx = a_d * (points - self.x) / dt + (1 - a_d) * self.dx
         speed = np.linalg.norm(self.dx, axis=1, keepdims=True)
-        a = self._alpha(MIN_CUTOFF + BETA * speed, dt)
+        a = self._alpha(self.cutoff + BETA * speed, dt)
         self.x = a * points + (1 - a) * self.x
         self.t = t
         return self.x
 
 
 class GestureStabilizer:
+    """A gesture must be seen N results in a row before it counts."""
+
     def __init__(self):
         self.reset()
 
@@ -231,12 +395,15 @@ class GestureStabilizer:
             self.candidate, self.count = raw, 0
         self.count += 1
         needed = FAST_SWITCH if raw in ("DRAW", "HOVER", "CLEAR") else SLOW_SWITCH
+        if self.stable == "DRAW" and raw != "DRAW":
+            needed = max(needed, LEAVE_DRAW)
         if self.count >= needed:
             self.stable = raw
         return self.stable
 
 
 class HoldTrigger:
+    """Fires an action once a gesture has been held long enough."""
 
     def __init__(self):
         self.reset()
@@ -257,6 +424,7 @@ class HoldTrigger:
         return None, progress
 
 
+# ================================================================= slides
 class Slide:
     def __init__(self, w, h, background=None):
         self.background = background
@@ -337,6 +505,7 @@ class Deck:
         return view
 
 
+# ================================================================= app
 class AirCanvas:
     def __init__(self, w, h):
         self.deck = Deck(w, h)
@@ -348,7 +517,7 @@ class AirCanvas:
         self.seen, self.pts, self.state = 0, None, None
         self.anchor = None
         self.last_seen = 0.0
-        self.mode, self.fps, self.last_frame = "NO HAND", 0.0, time.monotonic()
+        self.fps, self.last_frame = 0.0, time.monotonic()
         self.view = None
         self.pen = self.rubber = None
 
@@ -383,9 +552,8 @@ class AirCanvas:
         raw = classify(pts)
         mode = self.stabilizer.update(raw)
 
-        tip = pts[8]
-        rubber = tuple(sum(pts[i][k] for i in (8, 12, 16)) // 3
-                       for k in (0, 1))
+        tip = pts[TIP]
+        rubber = tuple(sum(pts[i][k] for i in (8, 12, 16)) // 3 for k in (0, 1))
         radius = max(25, int(dist(pts[0], pts[9]) * 0.45))
 
         action, progress = self.trigger.update(mode, t)
@@ -405,8 +573,7 @@ class AirCanvas:
                 else:
                     middle = ((self.pen[0] + tip[0]) // 2,
                               (self.pen[1] + tip[1]) // 2)
-                    slide.curve(self.anchor, self.pen, middle,
-                                COLORS[self.color])
+                    slide.curve(self.anchor, self.pen, middle, COLORS[self.color])
                     self.anchor, self.pen = middle, tip
         elif mode == "ERASE":
             if self.pen is not None:
@@ -427,31 +594,40 @@ class AirCanvas:
 
     def step(self, frame, tracker):
         tracker.submit(frame)
-        seq, hand = tracker.latest()
+        seq, hand, t = tracker.latest()
         if seq != self.seen:
             self.seen = seq
-            t = time.monotonic()
             if hand is None:
                 self.no_hand(t)
             else:
                 smooth = self.smoother(hand * self.size, t)
                 self.pts = [(int(round(x)), int(round(y))) for x, y in smooth]
                 self.state = self.hand(self.pts, t)
+        elif self.state is not None:
+            # tracker went quiet: don't leave a stroke hanging forever
+            now = time.monotonic()
+            if now - self.last_seen > 0.5:
+                self.no_hand(now)
         return self.pts, self.state
 
-    def show(self, frame, state):
+    def show(self, frame, pts, state, det_fps):
         now = time.monotonic()
         self.fps = 0.9 * self.fps + 0.1 / max(now - self.last_frame, 1e-3)
         self.last_frame = now
+
         view = self.deck.render(frame)
-        if self.pen is not None:
-            cv2.line(view, self.anchor, self.pen, COLORS[self.color],
-                     BRUSH, cv2.LINE_AA)
         mode = "NO HAND"
         if state:
             mode, cursor, size, progress = state
+            if self.pen is not None:
+                # live stroke runs all the way to the fingertip, so it never trails behind
+                path = np.array([self.anchor, self.pen, cursor], np.int32)
+                cv2.polylines(view, [path], False, COLORS[self.color],
+                              BRUSH, cv2.LINE_AA)
+            if pts:
+                draw_skeleton(view, pts)
             draw_cursor(view, mode, cursor, size, progress, COLORS[self.color])
-        draw_status(view, self, mode, self.fps)
+        draw_status(view, self, mode, self.fps, det_fps)
         self.view = view
         return view
 
@@ -464,6 +640,7 @@ class AirCanvas:
             cv2.imwrite(f"slide_{self.deck.index + 1}.png", self.view)
 
 
+# ================================================================= drawing helpers
 def draw_cursor(view, mode, cursor, size, progress, color):
     cv2.circle(view, cursor, size, color if mode == "DRAW" else (255, 255, 255), 2)
     if progress > 0:
@@ -471,10 +648,10 @@ def draw_cursor(view, mode, cursor, size, progress, color):
                     (0, 255, 255), 5)
 
 
-def draw_status(view, app, mode, fps):
+def draw_status(view, app, mode, fps, det_fps):
     text = (f"{mode}   Slide {app.deck.index + 1}/{len(app.deck.slides)}"
-            f"   FPS {fps:.0f}")
-    cv2.rectangle(view, (0, 0), (560, 50), (30, 30, 30), -1)
+            f"   FPS {fps:.0f}   DET {det_fps:.0f}")
+    cv2.rectangle(view, (0, 0), (640, 50), (30, 30, 30), -1)
     cv2.circle(view, (25, 25), 13, COLORS[app.color], -1)
     cv2.putText(view, text, (50, 33), cv2.FONT_HERSHEY_SIMPLEX, 0.75,
                 (255, 255, 255), 2, cv2.LINE_AA)
@@ -487,6 +664,7 @@ def draw_skeleton(view, pts):
         cv2.circle(view, point, 4, (0, 255, 0), -1)
 
 
+# ================================================================= main
 def main():
     if not os.path.isfile(MODEL_PATH):
         print(f"Error: model file not found at {MODEL_PATH}")
@@ -497,7 +675,10 @@ def main():
         print("Error: Could not open camera (try changing CAMERA_INDEX to 1 or 2).")
         return
 
-    tracker = HandTracker(MODEL_PATH)
+    tracker = HandTracker(MODEL_PATH, FACE_MODEL_PATH)
+    if tracker.face_detector is None:
+        print("Note: face model not found, running without face exclusion "
+              "(put blaze_face_short_range.tflite in the models folder).")
     app = None
     failures = 0
 
@@ -512,15 +693,12 @@ def main():
                 continue
             failures = 0
 
-            img = cv2.flip(img, 1)
+            img = cv2.flip(img, 1)          # new array; nothing draws on it after submit
             h, w = img.shape[:2]
             app = app or AirCanvas(w, h)
 
             pts, state = app.step(img, tracker)
-            if pts:
-                draw_skeleton(img, pts)
-
-            cv2.imshow("Air Canvas Vision", app.show(img, state))
+            cv2.imshow("Air Canvas Vision", app.show(img, pts, state, tracker.fps))
             key = cv2.waitKey(1) & 0xFF
             if key == ord("q"):
                 break
