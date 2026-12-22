@@ -6,6 +6,7 @@ Kept apart from main.py so main.py is only the loop, and these are easy to find 
 """
 
 import os
+import threading
 import time
 
 import cv2
@@ -51,17 +52,74 @@ def load_canvas():
         return SimpleCanvas(WIDTH, HEIGHT)
 
 
-def open_camera(index):
-    backend = cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY
-    cap = cv2.VideoCapture(index, backend)
-    if not cap.isOpened():
-        cap = cv2.VideoCapture(index)
-    if not cap.isOpened():
-        print("[main] No webcam found - using a blank background")
-        return None
+class LatestFrameCamera:
+    """Reads the webcam on its own thread and always hands out the NEWEST frame.
+
+    A plain cv2.VideoCapture.read() returns the oldest queued frame, so any time the main loop is
+    slower than the camera the picture falls further and further behind (that is the 'lag').
+    """
+
+    def __init__(self, cap):
+        self.cap = cap
+        self.frame = None
+        self.running = True
+        self.ready = threading.Condition()
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def _loop(self):
+        while self.running:
+            ok, frame = self.cap.read()
+            if ok:
+                with self.ready:
+                    self.frame = frame
+                    self.ready.notify_all()
+            else:
+                time.sleep(0.02)
+
+    def isOpened(self):
+        return self.cap.isOpened()
+
+    def read(self):
+        with self.ready:
+            self.ready.wait_for(lambda: self.frame is not None, timeout=0.5)
+            frame, self.frame = self.frame, None
+        return frame is not None, frame
+
+    def release(self):
+        self.running = False
+        self.thread.join(timeout=1)
+        self.cap.release()
+
+
+def _configure(cap, mjpg):
+    if mjpg:            # compressed video: many webcams only reach 30 fps at 720p this way
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, WIDTH)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, HEIGHT)
-    return cap
+    cap.set(cv2.CAP_PROP_FPS, 30)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+
+def open_camera(index):
+    backend = cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY
+    for mjpg in (True, False):          # fall back to the driver default if MJPG gives no picture
+        cap = cv2.VideoCapture(index, backend)
+        if not cap.isOpened():
+            cap.release()
+            cap = cv2.VideoCapture(index)
+        if not cap.isOpened():
+            cap.release()
+            print("[main] No webcam found - using a blank background")
+            return None
+        _configure(cap, mjpg)
+        if any(cap.read()[0] for _ in range(10)):
+            print(f"[main] Camera {int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x"
+                  f"{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))} ({'MJPG' if mjpg else 'default format'})")
+            return LatestFrameCamera(cap)
+        cap.release()
+    print("[main] Webcam opened but gave no picture - using a blank background")
+    return None
 
 
 # --------------------------------------------------------------------------- #

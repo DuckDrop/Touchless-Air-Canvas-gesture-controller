@@ -16,6 +16,10 @@ SLIDES_DIR = os.path.join(BASE_DIR, "slides")
 CAMERA_INDEX = 0
 FRAME_W, FRAME_H = 1280, 720
 DETECT_W = 480
+MIN_DETECT_CONF = 0.75     # was 0.6: raise it if something that is not a hand still gets picked up
+MIN_PRESENCE_CONF = 0.65   # was 0.5
+MIN_TRACK_CONF = 0.65      # was 0.5
+MIN_HAND_SCORE = 0.80      # reject a result whose handedness score is below this
 
 MIN_CUTOFF = 1.5
 BETA = 0.06
@@ -176,9 +180,10 @@ class HandTracker:
             base_options=mp_python.BaseOptions(model_asset_path=model_path),
             running_mode=mp_vision.RunningMode.LIVE_STREAM,
             num_hands=1,
-            min_hand_detection_confidence=0.6,
-            min_hand_presence_confidence=0.5,
-            min_tracking_confidence=0.5,
+            # stricter than the defaults so a shirt, face or curtain is not mistaken for a hand
+            min_hand_detection_confidence=MIN_DETECT_CONF,
+            min_hand_presence_confidence=MIN_PRESENCE_CONF,
+            min_tracking_confidence=MIN_TRACK_CONF,
             result_callback=self._on_result,
         )
         self.landmarker = mp_vision.HandLandmarker.create_from_options(options)
@@ -187,6 +192,11 @@ class HandTracker:
         hand = None
         if result.hand_landmarks:
             hand = np.array([(p.x, p.y) for p in result.hand_landmarks[0]])
+            try:                                    # the model's own "is this a hand" score
+                if result.handedness[0][0].score < MIN_HAND_SCORE:
+                    hand = None
+            except (AttributeError, IndexError, TypeError):
+                pass
         now = time.monotonic()
         self.fps = 0.9 * self.fps + 0.1 / max(now - self._last_result, 1e-3)
         self._last_result = now

@@ -141,7 +141,8 @@ class DesktopSession:
 
         canvas_state = self._to_canvas(screen)
         events = self.actions.update(canvas_state, now)
-        events = self.canvas.filter_events(events)      # drawing mode ignores swipes, slides mode ignores snap
+        # DRAW mode ignores swipes (no accidental slide changes); SLIDES mode ignores shape snap
+        events = self.canvas.filter_events(events)
         if self.canvas.save_requested:
             self.canvas.save_requested = False
             events.append("SAVE")

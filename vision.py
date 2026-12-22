@@ -6,6 +6,7 @@ import urllib.request
 from collections import deque
 
 import cv2
+import numpy as np
 
 import compvision
 from compvision import HAND_CONNECTIONS, LandmarkSmoother, classify, dist
@@ -16,6 +17,9 @@ DEFAULT_MODEL = os.path.join("models", "hand_landmarker.task")
 FACE_MODEL = os.path.join(BASE_DIR, "models", "blaze_face_short_range.tflite")
 
 DEBUG_SWIPE = False
+DEBUG_POSE = False          # True prints every pose change (slow in a Windows terminal if it flickers)
+ACQUIRE_RESULTS = 3         # results in a row before a NEW hand is accepted
+MIN_PALM, MAX_PALM = 0.05, 0.65     # wrist->middle knuckle as a fraction of the frame height
 REVERSE_SLIDES = False
 LOST_GRACE = 0.25
 SWIPE_WINDOW = 0.45
@@ -146,22 +150,29 @@ class HandTracker:
         self.points = None
         self.cursor = None
         self.pulse = None
+        self.streak = 0
         self.history = deque()
         self.swipe_armed = True
 
     def process(self, frame):
         height, width = frame.shape[:2]
         if self.stream is not None:
-            self.stream.submit(frame.copy())
-            seq, hand, stamp = self.stream.latest()
+            self.stream.submit(frame)       # submit() resizes into its own array, no copy needed
+            seq, hand, _ = self.stream.latest()
         else:
-            seq, hand, stamp = self.seen, None, time.monotonic()
+            seq, hand = self.seen, None
 
-        now = time.monotonic()
+        now = time.monotonic()              # one clock for everything (callback times arrive in bursts)
         if seq != self.seen:
             self.seen = seq
-            if hand is not None:
-                self._update(hand, width, height, stamp or now)
+            if hand is not None and self._looks_like_hand(hand, width, height):
+                self.streak += 1
+                # a hand that is already being tracked is accepted at once; a NEW one must show up
+                # in a few results in a row, so a one-frame false detection (shirt, face) is ignored
+                if self.points is not None or self.streak >= ACQUIRE_RESULTS:
+                    self._update(hand, width, height, now)
+            else:
+                self.streak = 0
 
         if self.points is not None and now - self.last_seen > LOST_GRACE:
             self._reset()
@@ -181,6 +192,31 @@ class HandTracker:
 
         return self._state()
 
+    @staticmethod
+    def _looks_like_hand(hand, width, height):
+        """Cheap sanity check on the 21 landmarks: the model sometimes 'finds' a hand in a shirt,
+        a face or a curtain, and those skeletons have impossible proportions or size."""
+        pts = hand * (width, height)
+        if not np.isfinite(pts).all():
+            return False
+        if (hand < -0.25).any() or (hand > 1.25).any():
+            return False
+        palm = math.dist(pts[0], pts[9])                     # wrist -> middle knuckle
+        if not (MIN_PALM * height < palm < MAX_PALM * height):
+            return False
+        if not (0.25 < math.dist(pts[5], pts[17]) / palm < 1.9):   # knuckle row vs palm length
+            return False
+        reach = max(math.dist(pts[0], pts[tip]) for tip in (4, 8, 12, 16, 20))
+        if reach >= 3.0 * palm:                              # fingers cannot be far longer than the palm
+            return False
+        # bone lengths do not change when a finger curls, so each finger's 3 segments added up
+        # must stay a sensible multiple of the palm (random / fake skeletons break this)
+        for base in (5, 9, 13, 17):
+            chain = sum(math.dist(pts[base + i], pts[base + i + 1]) for i in range(3))
+            if not (0.2 * palm < chain < 1.9 * palm):
+                return False
+        return True
+
     def _update(self, hand, width, height, now):
         previous = self.cursor
         smooth = self.smoother(hand * (width, height), now)
@@ -199,7 +235,7 @@ class HandTracker:
         self._move_cursor(raw, points)
         if self.stable == "DRAW":
             self.last_draw = now
-        if entered:
+        if entered and DEBUG_POSE:
             print(f"[vision] {self.stable}")
 
         if (

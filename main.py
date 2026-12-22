@@ -249,6 +249,8 @@ def main():
                 full = not full
                 cv2.setWindowProperty(WINDOW, cv2.WND_PROP_FULLSCREEN,
                                       cv2.WINDOW_FULLSCREEN if full else cv2.WINDOW_NORMAL)
+                if not full:                                # leaving fullscreen: restore the small size
+                    cv2.resizeWindow(WINDOW, 960, 540)
             elif k in (ord("v"), ord("V")):                 # V = webcam full-frame view
                 cam_view = not cam_view
                 say("Webcam view" if cam_view else "Slide view")
